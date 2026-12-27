@@ -49,15 +49,21 @@ function LoginForm() {
         if (otpError) throw otpError;
         setMagicSent(true);
       } else if (mode === "signup") {
-        const { error: signUpError } = await supabase.auth.signUp({
-          email: email.trim(),
-          password,
-          options: {
-            emailRedirectTo: callbackUrl,
-          },
-        });
+        const { data: signUpData, error: signUpError } =
+          await supabase.auth.signUp({
+            email: email.trim(),
+            password,
+            options: {
+              emailRedirectTo: callbackUrl,
+            },
+          });
         if (signUpError) throw signUpError;
-        setMagicSent(true);
+        if (signUpData.session) {
+          router.push(redirectTo);
+          router.refresh();
+        } else {
+          setMagicSent(true);
+        }
       } else {
         const { error: signInError } = await supabase.auth.signInWithPassword({
           email: email.trim(),
