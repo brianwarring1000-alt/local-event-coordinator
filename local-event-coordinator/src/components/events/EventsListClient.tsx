@@ -149,9 +149,13 @@ export function EventsListClient({
         router.push(`/events/${newEvent.id}`);
       }
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Could not save event."
-      );
+      const msg =
+        err instanceof Error
+          ? err.message
+          : typeof err === "object" && err !== null && "message" in err
+          ? String((err as { message: unknown }).message)
+          : "Could not save event.";
+      setError(msg);
     } finally {
       setSubmitting(false);
     }
@@ -476,9 +480,13 @@ export function EventsListClient({
 
       router.push(`/events/${ev.id}`);
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Could not load sample event."
-      );
+      const msg =
+        err instanceof Error
+          ? err.message
+          : typeof err === "object" && err !== null && "message" in err
+          ? String((err as { message: unknown }).message)
+          : "Could not load sample event.";
+      setError(msg);
       setLoadingSample(false);
     }
   }
