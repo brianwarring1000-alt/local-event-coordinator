@@ -271,7 +271,33 @@ export function RunOfShowPrintView({
                       key={item.id}
                       transform={`translate(${item.x}, ${item.y}) rotate(${item.rotation}, ${cx}, ${cy})`}
                     >
-                      {item.type === "round_table" ? (
+                      {(item.type === "custom_polygon" ||
+                        item.type === "custom_freehand") &&
+                      item.points &&
+                      item.points.length >= 2 ? (
+                        <path
+                          d={
+                            item.points
+                              .map(
+                                (p, i) =>
+                                  `${i === 0 ? "M" : "L"} ${Math.round(p.x)} ${Math.round(p.y)}`
+                              )
+                              .join(" ") +
+                            (item.type === "custom_polygon" || item.closed
+                              ? " Z"
+                              : "")
+                          }
+                          fill={
+                            item.type === "custom_polygon" || item.closed
+                              ? "#eff6ff"
+                              : "none"
+                          }
+                          stroke={item.color || "#2563eb"}
+                          strokeWidth="2.5"
+                          strokeLinejoin="round"
+                          strokeLinecap="round"
+                        />
+                      ) : item.type === "round_table" ? (
                         <circle
                           cx={cx}
                           cy={cy}
