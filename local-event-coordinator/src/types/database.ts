@@ -17,7 +17,14 @@ export type FloorplanItemType =
   | "dj_booth"
   | "gift_table"
   | "power_outlet"
-  | "entry_door";
+  | "entry_door"
+  | "custom_polygon"
+  | "custom_freehand";
+
+export interface FloorplanPoint {
+  x: number;
+  y: number;
+}
 
 export interface FloorplanCanvasConfig {
   width: number;
@@ -37,6 +44,9 @@ export interface FloorplanItem {
   rotation: number; // 0, 90, 180, 270
   vendor_id: string | null;
   notes: string;
+  points?: FloorplanPoint[]; // Relative to (x, y) for custom_polygon / custom_freehand
+  color?: string; // Optional custom accent color
+  closed?: boolean; // Whether freehand path is closed & filled
 }
 
 export interface FloorplanJson {
