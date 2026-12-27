@@ -6,8 +6,12 @@ import {
   CopyPlus,
   Grid,
   Loader2,
+  MousePointer2,
+  PenTool,
+  Pentagon,
   RotateCw,
   Trash2,
+  Undo2,
   X,
 } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
@@ -17,6 +21,7 @@ import {
   type FloorplanItem,
   type FloorplanItemType,
   type FloorplanJson,
+  type FloorplanPoint,
 } from "@/types/database";
 
 interface FloorplanTabProps {
@@ -26,10 +31,11 @@ interface FloorplanTabProps {
   onFloorplanChange: (next: FloorplanJson) => void;
 }
 
+type ToolMode = "select" | "polygon" | "freehand";
+
 interface PresetDef {
   type: FloorplanItemType;
   label: string;
-  shortLabel: string;
   width: number;
   height: number;
   fill: string;
@@ -42,7 +48,6 @@ const PRESETS: PresetDef[] = [
   {
     type: "round_table",
     label: "Round Table",
-    shortLabel: "Round Table",
     width: 100,
     height: 100,
     fill: "#eff6ff",
@@ -53,7 +58,6 @@ const PRESETS: PresetDef[] = [
   {
     type: "rect_table",
     label: "Rect Table",
-    shortLabel: "Rect Table",
     width: 140,
     height: 60,
     fill: "#f0fdf4",
@@ -64,7 +68,6 @@ const PRESETS: PresetDef[] = [
   {
     type: "dessert_table",
     label: "Dessert Table",
-    shortLabel: "Dessert",
     width: 120,
     height: 60,
     fill: "#fdf2f8",
@@ -75,7 +78,6 @@ const PRESETS: PresetDef[] = [
   {
     type: "backdrop_arch",
     label: "Backdrop Arch",
-    shortLabel: "Arch",
     width: 140,
     height: 40,
     fill: "#f5f3ff",
@@ -86,7 +88,6 @@ const PRESETS: PresetDef[] = [
   {
     type: "buffet",
     label: "Buffet Station",
-    shortLabel: "Buffet",
     width: 180,
     height: 60,
     fill: "#fff7ed",
@@ -97,7 +98,6 @@ const PRESETS: PresetDef[] = [
   {
     type: "dj_booth",
     label: "DJ Booth",
-    shortLabel: "DJ Booth",
     width: 140,
     height: 80,
     fill: "#eef2ff",
@@ -108,7 +108,6 @@ const PRESETS: PresetDef[] = [
   {
     type: "gift_table",
     label: "Gift Table",
-    shortLabel: "Gifts",
     width: 100,
     height: 60,
     fill: "#ecfeff",
@@ -119,7 +118,6 @@ const PRESETS: PresetDef[] = [
   {
     type: "power_outlet",
     label: "Power Outlet",
-    shortLabel: "Power",
     width: 56,
     height: 56,
     fill: "#fef3c7",
@@ -130,7 +128,6 @@ const PRESETS: PresetDef[] = [
   {
     type: "entry_door",
     label: "Entry Door",
-    shortLabel: "Entry",
     width: 90,
     height: 36,
     fill: "#f1f5f9",
@@ -144,6 +141,20 @@ const PRESET_MAP = new Map<FloorplanItemType, PresetDef>(
   PRESETS.map((p) => [p.type, p])
 );
 
+const COLOR_SWATCHES = [
+  { name: "Blue", stroke: "#2563eb", fill: "#dbeafe" },
+  { name: "Emerald", stroke: "#059669", fill: "#d1fae5" },
+  { name: "Purple", stroke: "#7c3aed", fill: "#ede9fe" },
+  { name: "Amber", stroke: "#d97706", fill: "#fef3c7" },
+  { name: "Rose", stroke: "#e11d48", fill: "#ffe4e6" },
+  { name: "Slate", stroke: "#475569", fill: "#e2e8f0" },
+];
+
+function getSwatchColors(strokeColor?: string) {
+  const match = COLOR_SWATCHES.find((s) => s.stroke === strokeColor);
+  return match || COLOR_SWATCHES[0];
+}
+
 function normalizeFloorplan(fp: FloorplanJson | null | undefined): FloorplanJson {
   return {
     canvas: {
@@ -156,6 +167,23 @@ function normalizeFloorplan(fp: FloorplanJson | null | undefined): FloorplanJson
   };
 }
 
+function makeId(): string {
+  return typeof crypto !== "undefined" && "randomUUID" in crypto
+    ? crypto.randomUUID()
+    : `item-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function pointsToSvgPath(points: FloorplanPoint[], closed: boolean): string {
+  if (points.length === 0) return "";
+  const cmds = points.map(
+    (p, idx) => `${idx === 0 ? "M" : "L"} ${Math.round(p.x)} ${Math.round(p.y)}`
+  );
+  if (closed && points.length >= 3) {
+    cmds.push("Z");
+  }
+  return cmds.join(" ");
+}
+
 export function FloorplanTab({
   eventId,
   floorplan,
@@ -165,6 +193,13 @@ export function FloorplanTab({
   const [data, setData] = useState<FloorplanJson>(() =>
     normalizeFloorplan(floorplan)
   );
+  const [toolMode, setToolMode] = useState<ToolMode>("select");
+  const [drawColor, setDrawColor] = useState<string>(COLOR_SWATCHES[0].stroke);
+  const [freehandClosed, setFreehandClosed] = useState<boolean>(true);
+
+  const [polyDraft, setPolyDraft] = useState<FloorplanPoint[]>([]);
+  const [freehandDraft, setFreehandDraft] = useState<FloorplanPoint[]>([]);
+
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [snapToGrid, setSnapToGrid] = useState(true);
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved">(
@@ -178,16 +213,17 @@ export function FloorplanTab({
     offsetY: number;
     pointerId: number;
   } | null>(null);
+  const freehandPointerRef = useRef<number | null>(null);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isLocalMutationRef = useRef(false);
 
-  // Sync external Realtime updates when not actively dragging
+  // Sync external Realtime updates when not actively dragging/drawing
   useEffect(() => {
     if (isLocalMutationRef.current) {
       isLocalMutationRef.current = false;
       return;
     }
-    if (!dragRef.current && floorplan) {
+    if (!dragRef.current && freehandPointerRef.current === null && floorplan) {
       setData(normalizeFloorplan(floorplan));
     }
   }, [floorplan]);
@@ -225,15 +261,15 @@ export function FloorplanTab({
     }, 650);
   }
 
-  function clientToSvgCoords(clientX: number, clientY: number) {
+  function clientToSvgCoords(clientX: number, clientY: number): FloorplanPoint {
     const svg = svgRef.current;
     if (!svg) return { x: 0, y: 0 };
     const rect = svg.getBoundingClientRect();
     const scaleX = data.canvas.width / rect.width;
     const scaleY = data.canvas.height / rect.height;
     return {
-      x: (clientX - rect.left) * scaleX,
-      y: (clientY - rect.top) * scaleY,
+      x: Math.max(0, Math.min(data.canvas.width, (clientX - rect.left) * scaleX)),
+      y: Math.max(0, Math.min(data.canvas.height, (clientY - rect.top) * scaleY)),
     };
   }
 
@@ -243,15 +279,155 @@ export function FloorplanTab({
     return Math.round(val / grid) * grid;
   }
 
+  function commitCustomShape(
+    type: "custom_polygon" | "custom_freehand",
+    rawPoints: FloorplanPoint[],
+    closed: boolean
+  ) {
+    if (rawPoints.length < 2) return;
+    const xs = rawPoints.map((p) => p.x);
+    const ys = rawPoints.map((p) => p.y);
+    const minX = Math.min(...xs);
+    const minY = Math.min(...ys);
+    const maxX = Math.max(...xs);
+    const maxY = Math.max(...ys);
+    const width = Math.max(24, Math.round(maxX - minX));
+    const height = Math.max(24, Math.round(maxY - minY));
+
+    const relativePoints = rawPoints.map((p) => ({
+      x: Math.round(p.x - minX),
+      y: Math.round(p.y - minY),
+    }));
+
+    const existingCount = data.items.filter(
+      (i) => i.type === "custom_polygon" || i.type === "custom_freehand"
+    ).length;
+
+    const newItem: FloorplanItem = {
+      id: makeId(),
+      type,
+      label:
+        type === "custom_polygon"
+          ? `Custom Zone ${existingCount + 1}`
+          : `Sketch ${existingCount + 1}`,
+      x: Math.round(minX),
+      y: Math.round(minY),
+      width,
+      height,
+      rotation: 0,
+      vendor_id: null,
+      notes: "",
+      points: relativePoints,
+      color: drawColor,
+      closed,
+    };
+
+    const next: FloorplanJson = {
+      ...data,
+      items: [...data.items, newItem],
+    };
+    setSelectedId(newItem.id);
+    scheduleSave(next);
+  }
+
+  function handleFinishPolygon() {
+    if (polyDraft.length >= 3) {
+      commitCustomShape("custom_polygon", polyDraft, true);
+    }
+    setPolyDraft([]);
+    setToolMode("select");
+  }
+
+  function handleSwitchMode(nextMode: ToolMode) {
+    setPolyDraft([]);
+    setFreehandDraft([]);
+    freehandPointerRef.current = null;
+    if (nextMode !== "select") {
+      setSelectedId(null);
+    }
+    setToolMode(nextMode);
+  }
+
+  function handleCanvasPointerDown(e: React.PointerEvent<SVGSVGElement>) {
+    if (toolMode === "select") {
+      setSelectedId(null);
+      return;
+    }
+
+    const raw = clientToSvgCoords(e.clientX, e.clientY);
+
+    if (toolMode === "polygon") {
+      const pt = { x: snap(raw.x), y: snap(raw.y) };
+      // If tapping near the first point with >= 3 points, auto-close the polygon
+      if (polyDraft.length >= 3) {
+        const first = polyDraft[0];
+        const dist = Math.hypot(pt.x - first.x, pt.y - first.y);
+        if (dist <= 24) {
+          commitCustomShape("custom_polygon", polyDraft, true);
+          setPolyDraft([]);
+          setToolMode("select");
+          return;
+        }
+      }
+      setPolyDraft((prev) => [...prev, pt]);
+      return;
+    }
+
+    if (toolMode === "freehand") {
+      freehandPointerRef.current = e.pointerId;
+      e.currentTarget.setPointerCapture(e.pointerId);
+      setFreehandDraft([{ x: Math.round(raw.x), y: Math.round(raw.y) }]);
+    }
+  }
+
+  function handleCanvasPointerMove(e: React.PointerEvent<SVGSVGElement>) {
+    if (
+      toolMode !== "freehand" ||
+      freehandPointerRef.current !== e.pointerId
+    ) {
+      return;
+    }
+
+    const raw = clientToSvgCoords(e.clientX, e.clientY);
+    setFreehandDraft((prev) => {
+      if (prev.length === 0) return [{ x: Math.round(raw.x), y: Math.round(raw.y) }];
+      const last = prev[prev.length - 1];
+      // Keep points compact by sampling every >= 8 SVG units
+      if (Math.hypot(raw.x - last.x, raw.y - last.y) < 8) {
+        return prev;
+      }
+      return [...prev, { x: Math.round(raw.x), y: Math.round(raw.y) }];
+    });
+  }
+
+  function handleCanvasPointerUp(e: React.PointerEvent<SVGSVGElement>) {
+    if (
+      toolMode !== "freehand" ||
+      freehandPointerRef.current !== e.pointerId
+    ) {
+      return;
+    }
+    freehandPointerRef.current = null;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // Ignore if capture already released
+    }
+
+    if (freehandDraft.length >= 2) {
+      commitCustomShape("custom_freehand", freehandDraft, freehandClosed);
+    }
+    setFreehandDraft([]);
+    setToolMode("select");
+  }
+
   function handleAddPreset(preset: PresetDef) {
+    handleSwitchMode("select");
     const count =
       data.items.filter((i) => i.type === preset.type).length + 1;
     const offset = ((data.items.length * 24) % 240) + 80;
     const newItem: FloorplanItem = {
-      id:
-        typeof crypto !== "undefined" && "randomUUID" in crypto
-          ? crypto.randomUUID()
-          : `item-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      id: makeId(),
       type: preset.type,
       label: `${preset.label} ${count}`,
       x: snap(offset),
@@ -275,6 +451,7 @@ export function FloorplanTab({
     e: React.PointerEvent<SVGGElement>,
     item: FloorplanItem
   ) {
+    if (toolMode !== "select") return;
     e.stopPropagation();
     setSelectedId(item.id);
 
@@ -351,13 +528,11 @@ export function FloorplanTab({
     if (!current) return;
     const copyItem: FloorplanItem = {
       ...current,
-      id:
-        typeof crypto !== "undefined" && "randomUUID" in crypto
-          ? crypto.randomUUID()
-          : `item-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      id: makeId(),
       label: `${current.label} (Copy)`,
-      x: Math.min(data.canvas.width - current.width, snap(current.x + 40)),
-      y: Math.min(data.canvas.height - current.height, snap(current.y + 40)),
+      x: Math.min(data.canvas.width - 40, snap(current.x + 40)),
+      y: Math.min(data.canvas.height - 40, snap(current.y + 40)),
+      points: current.points ? current.points.map((p) => ({ ...p })) : undefined,
     };
     const next: FloorplanJson = {
       ...data,
@@ -371,6 +546,26 @@ export function FloorplanTab({
     if (!selectedId) return;
     const current = data.items.find((i) => i.id === selectedId);
     if (!current) return;
+
+    if (
+      (current.type === "custom_polygon" ||
+        current.type === "custom_freehand") &&
+      current.points
+    ) {
+      const factor = multiplier === 0.75 ? 0.85 : multiplier === 1.3 ? 1.18 : 1;
+      if (factor === 1) return;
+      const scaledPoints = current.points.map((p) => ({
+        x: Math.round(p.x * factor),
+        y: Math.round(p.y * factor),
+      }));
+      updateSelectedItem({
+        width: Math.max(24, Math.round(current.width * factor)),
+        height: Math.max(24, Math.round(current.height * factor)),
+        points: scaledPoints,
+      });
+      return;
+    }
+
     const preset = PRESET_MAP.get(current.type);
     const baseW = preset?.width || 100;
     const baseH = preset?.height || 60;
@@ -403,8 +598,8 @@ export function FloorplanTab({
             Interactive Venue Floorplan
           </h2>
           <p className="text-xs text-slate-500">
-            Tap a preset to place it, then drag items with touch or mouse. Tap
-            any item to edit, rotate, or link a vendor.
+            Place presets, draw custom room walls (Polygon), or sketch freehand
+            shapes with touch or mouse.
           </p>
         </div>
 
@@ -440,41 +635,199 @@ export function FloorplanTab({
         </div>
       </div>
 
-      {/* Preset Palette */}
-      <div className="rounded-2xl border border-slate-200 bg-white p-3 shadow-sm">
-        <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 mb-2 px-1">
-          Add Venue Elements
-        </div>
-        <div className="flex flex-wrap gap-1.5">
-          {PRESETS.map((preset) => (
+      {/* Mode & Custom Drawing Toolbar */}
+      <div className="rounded-2xl border border-slate-200 bg-white p-3 shadow-sm space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
-              key={preset.type}
               type="button"
-              onClick={() => handleAddPreset(preset)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-brand-300 hover:bg-brand-50 hover:text-brand-800 transition-colors active:scale-95"
+              onClick={() => handleSwitchMode("select")}
+              className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition-colors ${
+                toolMode === "select"
+                  ? "bg-slate-900 text-white"
+                  : "border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
+              }`}
             >
-              <span
-                className="h-2.5 w-2.5 rounded-full border"
-                style={{
-                  backgroundColor: preset.fill,
-                  borderColor: preset.stroke,
-                }}
-              />
-              {preset.label}
+              <MousePointer2 className="h-3.5 w-3.5" />
+              Select / Move
             </button>
-          ))}
+
+            <button
+              type="button"
+              onClick={() => handleSwitchMode("polygon")}
+              className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition-colors ${
+                toolMode === "polygon"
+                  ? "bg-brand-600 text-white"
+                  : "border border-slate-200 bg-slate-50 text-slate-700 hover:bg-brand-50 hover:text-brand-700"
+              }`}
+            >
+              <Pentagon className="h-3.5 w-3.5" />
+              Draw Walls / Polygon
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleSwitchMode("freehand")}
+              className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition-colors ${
+                toolMode === "freehand"
+                  ? "bg-brand-600 text-white"
+                  : "border border-slate-200 bg-slate-50 text-slate-700 hover:bg-brand-50 hover:text-brand-700"
+              }`}
+            >
+              <PenTool className="h-3.5 w-3.5" />
+              Freehand Sketch
+            </button>
+          </div>
+
+          {/* Drawing Color Swatches when in Draw mode */}
+          {toolMode !== "select" && (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[11px] font-semibold text-slate-500">
+                Color:
+              </span>
+              {COLOR_SWATCHES.map((s) => (
+                <button
+                  key={s.stroke}
+                  type="button"
+                  onClick={() => setDrawColor(s.stroke)}
+                  className={`h-5 w-5 rounded-full border-2 transition-transform ${
+                    drawColor === s.stroke
+                      ? "scale-125 border-slate-900"
+                      : "border-white shadow-sm"
+                  }`}
+                  style={{ backgroundColor: s.stroke }}
+                  title={s.name}
+                  aria-label={`Set drawing color ${s.name}`}
+                />
+              ))}
+              {toolMode === "freehand" && (
+                <label className="ml-2 inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={freehandClosed}
+                    onChange={(e) => setFreehandClosed(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-slate-300 text-brand-600"
+                  />
+                  Fill closed shape
+                </label>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Active Drawing Instructions Bar */}
+        {toolMode === "polygon" && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-brand-50 border border-brand-200 px-3.5 py-2 text-xs text-brand-900">
+            <span>
+              <strong>Polygon Mode:</strong> Tap corners on the grid to build
+              custom walls or zones ({polyDraft.length} points). Tap the green
+              start dot or click <strong>Finish Shape</strong> to close.
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={polyDraft.length === 0}
+                onClick={() => setPolyDraft((prev) => prev.slice(0, -1))}
+                className="inline-flex items-center gap-1 rounded-lg bg-white border border-brand-200 px-2.5 py-1 font-semibold text-brand-800 disabled:opacity-40"
+              >
+                <Undo2 className="h-3.5 w-3.5" />
+                Undo Point
+              </button>
+              <button
+                type="button"
+                disabled={polyDraft.length < 3}
+                onClick={handleFinishPolygon}
+                className="inline-flex items-center gap-1 rounded-lg bg-brand-600 px-3 py-1 font-semibold text-white hover:bg-brand-700 disabled:opacity-40"
+              >
+                <Check className="h-3.5 w-3.5" />
+                Finish Shape
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSwitchMode("select")}
+                className="rounded-lg px-2 py-1 text-slate-600 hover:bg-white"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
+        {toolMode === "freehand" && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-brand-50 border border-brand-200 px-3.5 py-2 text-xs text-brand-900">
+            <span>
+              <strong>Freehand Mode:</strong> Press and drag anywhere on the
+              canvas to sketch a custom shape, curved bar, or boundary. Release
+              to place it.
+            </span>
+            <button
+              type="button"
+              onClick={() => handleSwitchMode("select")}
+              className="rounded-lg bg-white border border-brand-200 px-2.5 py-1 font-semibold text-brand-800"
+            >
+              Done
+            </button>
+          </div>
+        )}
+
+        {/* Preset Palette */}
+        <div className="border-t border-slate-100 pt-2.5">
+          <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 mb-2 px-1">
+            Quick Presets
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {PRESETS.map((preset) => (
+              <button
+                key={preset.type}
+                type="button"
+                onClick={() => handleAddPreset(preset)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-brand-300 hover:bg-brand-50 hover:text-brand-800 transition-colors active:scale-95"
+              >
+                <span
+                  className="h-2.5 w-2.5 rounded-full border"
+                  style={{
+                    backgroundColor: preset.fill,
+                    borderColor: preset.stroke,
+                  }}
+                />
+                {preset.label}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
       {/* Compact Inspector Bar when an item is selected */}
       {selectedItem && (
-        <div className="rounded-2xl border border-brand-200 bg-brand-50/60 p-4 shadow-sm">
-          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+        <div className="rounded-2xl border border-brand-200 bg-brand-50/60 p-4 shadow-sm space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-bold uppercase tracking-wide text-brand-800">
               Item Inspector —{" "}
-              {PRESET_MAP.get(selectedItem.type)?.label || selectedItem.type}
+              {selectedItem.type === "custom_polygon"
+                ? "Custom Polygon"
+                : selectedItem.type === "custom_freehand"
+                ? "Freehand Shape"
+                : PRESET_MAP.get(selectedItem.type)?.label || selectedItem.type}
             </span>
             <div className="flex flex-wrap items-center gap-1.5">
+              {/* Color Picker Swatches */}
+              <div className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1">
+                {COLOR_SWATCHES.map((s) => (
+                  <button
+                    key={s.stroke}
+                    type="button"
+                    onClick={() => updateSelectedItem({ color: s.stroke })}
+                    className={`h-4 w-4 rounded-full border ${
+                      selectedItem.color === s.stroke
+                        ? "ring-2 ring-slate-900 ring-offset-1"
+                        : "border-slate-200"
+                    }`}
+                    style={{ backgroundColor: s.stroke }}
+                    title={`Color: ${s.name}`}
+                  />
+                ))}
+              </div>
+
               <div className="inline-flex rounded-lg border border-slate-200 bg-white overflow-hidden text-[11px] font-semibold">
                 {[
                   { label: "S", scale: 0.75 },
@@ -582,9 +935,15 @@ export function FloorplanTab({
           <svg
             ref={svgRef}
             viewBox={`0 0 ${data.canvas.width} ${data.canvas.height}`}
-            onPointerDown={() => setSelectedId(null)}
+            onPointerDown={handleCanvasPointerDown}
+            onPointerMove={handleCanvasPointerMove}
+            onPointerUp={handleCanvasPointerUp}
+            onPointerCancel={handleCanvasPointerUp}
             className="block w-full h-auto min-h-[360px] select-none bg-slate-50/40"
-            style={{ touchAction: "none" }}
+            style={{
+              touchAction: "none",
+              cursor: toolMode === "select" ? "default" : "crosshair",
+            }}
           >
             <defs>
               <pattern
@@ -624,7 +983,17 @@ export function FloorplanTab({
 
             {/* Placed Items */}
             {data.items.map((item) => {
+              const isCustom =
+                item.type === "custom_polygon" ||
+                item.type === "custom_freehand";
               const preset = PRESET_MAP.get(item.type) || PRESETS[1];
+              const customSwatch = item.color
+                ? getSwatchColors(item.color)
+                : null;
+              const fill = customSwatch ? customSwatch.fill : preset.fill;
+              const stroke = customSwatch ? customSwatch.stroke : preset.stroke;
+              const textColor = customSwatch ? "#0f172a" : preset.textColor;
+
               const isSelected = item.id === selectedId;
               const linkedVendor = item.vendor_id
                 ? vendorMap.get(item.vendor_id)
@@ -640,22 +1009,42 @@ export function FloorplanTab({
                   onPointerMove={handleItemPointerMove}
                   onPointerUp={handleItemPointerUp}
                   onPointerCancel={handleItemPointerUp}
-                  style={{ cursor: "grab", touchAction: "none" }}
+                  style={{
+                    cursor: toolMode === "select" ? "grab" : "crosshair",
+                    touchAction: "none",
+                  }}
                 >
-                  {preset.shape === "circle" ? (
+                  {isCustom && item.points && item.points.length >= 2 ? (
+                    <path
+                      d={pointsToSvgPath(
+                        item.points,
+                        item.type === "custom_polygon" || Boolean(item.closed)
+                      )}
+                      fill={
+                        item.type === "custom_polygon" || item.closed
+                          ? fill
+                          : "none"
+                      }
+                      fillOpacity={0.75}
+                      stroke={isSelected ? "#145ef5" : stroke}
+                      strokeWidth={isSelected ? 4 : 3}
+                      strokeLinejoin="round"
+                      strokeLinecap="round"
+                    />
+                  ) : preset.shape === "circle" ? (
                     <circle
                       cx={cx}
                       cy={cy}
                       r={Math.min(item.width, item.height) / 2}
-                      fill={preset.fill}
-                      stroke={isSelected ? "#145ef5" : preset.stroke}
+                      fill={fill}
+                      stroke={isSelected ? "#145ef5" : stroke}
                       strokeWidth={isSelected ? 3.5 : 2}
                     />
                   ) : preset.shape === "arch" ? (
                     <path
                       d={`M 0 ${item.height} Q ${cx} -${item.height * 0.4} ${item.width} ${item.height} Z`}
-                      fill={preset.fill}
-                      stroke={isSelected ? "#145ef5" : preset.stroke}
+                      fill={fill}
+                      stroke={isSelected ? "#145ef5" : stroke}
                       strokeWidth={isSelected ? 3.5 : 2}
                     />
                   ) : preset.shape === "power" ? (
@@ -664,8 +1053,8 @@ export function FloorplanTab({
                         width={item.width}
                         height={item.height}
                         rx={12}
-                        fill={preset.fill}
-                        stroke={isSelected ? "#145ef5" : preset.stroke}
+                        fill={fill}
+                        stroke={isSelected ? "#145ef5" : stroke}
                         strokeWidth={isSelected ? 3.5 : 2}
                       />
                       <text
@@ -674,7 +1063,7 @@ export function FloorplanTab({
                         textAnchor="middle"
                         fontSize="16"
                         fontWeight="bold"
-                        fill={preset.textColor}
+                        fill={textColor}
                       >
                         ⚡
                       </text>
@@ -684,8 +1073,8 @@ export function FloorplanTab({
                       width={item.width}
                       height={item.height}
                       rx={preset.shape === "door" ? 4 : 10}
-                      fill={preset.fill}
-                      stroke={isSelected ? "#145ef5" : preset.stroke}
+                      fill={fill}
+                      stroke={isSelected ? "#145ef5" : stroke}
                       strokeWidth={isSelected ? 3.5 : 2}
                     />
                   )}
@@ -693,18 +1082,22 @@ export function FloorplanTab({
                   {/* Label */}
                   <text
                     x={cx}
-                    y={preset.shape === "power" ? cy + 16 : cy + (linkedVendor ? -3 : 4)}
+                    y={
+                      !isCustom && preset.shape === "power"
+                        ? cy + 16
+                        : cy + (linkedVendor ? -3 : 4)
+                    }
                     textAnchor="middle"
                     fontSize="12"
                     fontWeight="700"
-                    fill={preset.textColor}
+                    fill={textColor}
                     pointerEvents="none"
                   >
                     {item.label}
                   </text>
 
                   {/* Linked Vendor Sub-label */}
-                  {linkedVendor && preset.shape !== "power" && (
+                  {linkedVendor && (isCustom || preset.shape !== "power") && (
                     <text
                       x={cx}
                       y={cy + 13}
@@ -736,6 +1129,45 @@ export function FloorplanTab({
                 </g>
               );
             })}
+
+            {/* Live Polygon Draft Preview */}
+            {polyDraft.length > 0 && (
+              <g pointerEvents="none">
+                <path
+                  d={pointsToSvgPath(polyDraft, false)}
+                  fill="none"
+                  stroke={drawColor}
+                  strokeWidth="3"
+                  strokeDasharray="6 4"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+                {polyDraft.map((pt, idx) => (
+                  <circle
+                    key={idx}
+                    cx={pt.x}
+                    cy={pt.y}
+                    r={idx === 0 ? 8 : 5}
+                    fill={idx === 0 ? "#10b981" : drawColor}
+                    stroke="#ffffff"
+                    strokeWidth="2"
+                  />
+                ))}
+              </g>
+            )}
+
+            {/* Live Freehand Draft Preview */}
+            {freehandDraft.length > 1 && (
+              <path
+                d={pointsToSvgPath(freehandDraft, false)}
+                fill="none"
+                stroke={drawColor}
+                strokeWidth="3.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                pointerEvents="none"
+              />
+            )}
           </svg>
         </div>
 
