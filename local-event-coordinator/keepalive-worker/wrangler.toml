@@ -1,0 +1,9 @@
+name = "events-supabase-keepalive"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+[triggers]
+crons = ["0 12 */3 * *"]
+
+[vars]
+KEEPALIVE_URL = "https://events.warringdigitalsolutions.com/api/keepalive"
